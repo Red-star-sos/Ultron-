@@ -755,9 +755,50 @@ _STARTED = time.time()
 _OMNIROUTE_DOWN_UNTIL = 0.0
 
 
+def _local_model_file() -> Any:
+    from ultron.core.paths import get_config_dir
+
+    return get_config_dir() / "local_model.json"
+
+
+def local_model() -> str:
+    """The local model to use: the one chosen in Settings, else the launch default.
+
+    A name saved from the HUD wins over ``OMNIROUTE_LOCAL_FALLBACK`` because it is the
+    more specific act — someone looked at the list of installed models and picked one —
+    while the variable is what the installer leaves behind for an untouched install.
+    """
+    try:
+        data = json.loads(_local_model_file().read_text(encoding="utf-8"))
+        name = data.get("model")
+    except (OSError, ValueError, AttributeError):
+        return LOCAL_MODEL
+    return name.strip() if isinstance(name, str) and name.strip() else LOCAL_MODEL
+
+
+def _cloud_fallback_file() -> Any:
+    from ultron.core.paths import get_config_dir
+
+    return get_config_dir() / "cloud_fallback.json"
+
+
+def allow_cloud_fallback() -> bool:
+    """May a prompt the offline model could not answer be sent to the cloud instead?
+
+    Off unless the user turned it on, and the answer is "no" for anything that is not
+    literally True in the file: this decides whether text leaves the PC, so a corrupt
+    or half-written file has to fail towards keeping it here.
+    """
+    try:
+        data = json.loads(_cloud_fallback_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(isinstance(data, dict) and data.get("allow") is True)
+
+
 def _local_payload(messages: list[dict[str, Any]], *, stream: bool) -> dict[str, Any]:
     return {
-        "model": LOCAL_MODEL,
+        "model": local_model(),
         "messages": [
             {"role": m["role"], "content": m.get("content") or ""}
             for m in messages
@@ -794,7 +835,7 @@ class _NoBrain(httpx.ConnectError):
 
 
 class _NoLocalModel(_NoBrain):
-    """Ollama is running, but LOCAL_MODEL was never pulled."""
+    """Ollama is running, but the chosen local model was never pulled."""
 
 
 def _check_local(r: httpx.Response) -> None:
@@ -805,7 +846,7 @@ def _check_local(r: httpx.Response) -> None:
         if exc.response.status_code != 404:
             raise
         raise _NoLocalModel(
-            f"My offline model isn't installed. Run: ollama pull {LOCAL_MODEL}"
+            f"My offline model isn't installed. Run: ollama pull {local_model()}"
         ) from exc
 
 
@@ -817,7 +858,7 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
         timeout=httpx.Timeout(120, connect=2.0),
     )
     _check_local(r)
-    _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+    _BRAIN.update(model=local_model(), ms=int((time.time() - t) * 1000))
     content = (r.json().get("message") or {}).get("content") or ""
     return {"role": "assistant", "content": content}
 
@@ -843,14 +884,14 @@ def _local_stream(messages: list[dict[str, Any]]):
             delta = (chunk.get("message") or {}).get("content") or ""
             if delta:
                 if not marked:
-                    _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+                    _BRAIN.update(model=local_model(), ms=int((time.time() - t) * 1000))
                     marked = True
                 content += delta
                 yield delta
             if chunk.get("done"):
                 break
     if not marked:
-        _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+        _BRAIN.update(model=local_model(), ms=int((time.time() - t) * 1000))
     return {"role": "assistant", "content": content}
 
 
@@ -859,7 +900,15 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
     global _OMNIROUTE_DOWN_UNTIL
     url, headers, model = _endpoint(CLOUD_MODEL)
     if _skip_dead_omniroute(url, headers):
-        return _local(messages)
+        try:
+            return _local(messages)
+        except httpx.HTTPError as exc:
+            if not allow_cloud_fallback():
+                raise
+            logger.warning(
+                "Local %s failed (%s); trying the cloud once", local_model(), exc
+            )
+            _OMNIROUTE_DOWN_UNTIL = 0.0
     body: dict[str, Any] = {
         "model": model,
         "messages": _signed(url, _unsigned(messages)),
@@ -888,7 +937,7 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         ):
             _OMNIROUTE_DOWN_UNTIL = time.monotonic() + 30.0
         logger.warning(
-            "Cloud brain failed (%s); using local %s without tools", exc, LOCAL_MODEL
+            "Cloud brain failed (%s); using local %s without tools", exc, local_model()
         )
         return _local(messages)
 
@@ -958,7 +1007,17 @@ def _chat_stream(  # -> Generator[str, None, dict]
     global _OMNIROUTE_DOWN_UNTIL
     url, headers, model_id = _endpoint(model)
     if _skip_dead_omniroute(url, headers):
-        return (yield from _local_stream(messages))
+        try:
+            return (yield from _local_stream(messages))
+        except httpx.HTTPError as exc:
+            # The marker is a few minutes old by the time a long local reply fails, so
+            # the cloud may be back. Without the switch the user is told no, as before.
+            if not allow_cloud_fallback():
+                raise
+            logger.warning(
+                "Local %s failed (%s); trying the cloud once", local_model(), exc
+            )
+            _OMNIROUTE_DOWN_UNTIL = 0.0
     body = {
         "model": model_id,
         "messages": _signed(url, messages),
@@ -1050,12 +1109,12 @@ def _chat_stream(  # -> Generator[str, None, dict]
             logger.warning(
                 "Cloud brain stream failed (%s); using local %s without tools",
                 exc,
-                LOCAL_MODEL,
+                local_model(),
             )
             try:
                 return (yield from _local_stream(messages))
             except _NoLocalModel:
-                logger.warning("Local %s isn't installed", LOCAL_MODEL)
+                logger.warning("Local %s isn't installed", local_model())
                 # OmniRoute isn't running (an offline setup): the missing model is
                 # the problem to fix. Otherwise the cloud's own error says more.
                 if url == f"{OMNIROUTE}/v1/chat/completions" and isinstance(
@@ -1063,7 +1122,7 @@ def _chat_stream(  # -> Generator[str, None, dict]
                 ):
                     raise
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.HTTPStatusError):
-                logger.warning("Local %s isn't available", LOCAL_MODEL)
+                logger.warning("Local %s isn't available", local_model())
         # Nothing answered. OmniRoute (with a key or not) retries by itself.
         busy = isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)) or (
             isinstance(exc, httpx.HTTPStatusError)
@@ -2494,6 +2553,93 @@ def ultron_set_accessibility(req: _Accessibility, request: Request) -> dict[str,
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"adhd": req.adhd}), encoding="utf-8")
     return {"adhd": req.adhd}
+
+
+class _LocalModel(BaseModel):
+    model: str
+
+
+def _ollama_models() -> list[str] | None:
+    """The model names Ollama has pulled, or None when it isn't running.
+
+    None and [] are different answers: an empty list is a working Ollama with nothing
+    installed, which the picker explains differently from a service that is down.
+    """
+    try:
+        r = httpx.get(f"{LOCAL_URL}/api/tags", timeout=httpx.Timeout(5, connect=1.5))
+        r.raise_for_status()
+        data = r.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    tags = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(tags, list):
+        return None
+    return sorted(t["name"] for t in tags if isinstance(t, dict) and t.get("name"))
+
+
+class _CloudFallback(BaseModel):
+    allow: bool
+
+
+@ultron_router.get("/v1/ultron/cloud-fallback")
+def ultron_cloud_fallback(request: Request) -> dict[str, bool]:
+    """Whether an unanswered prompt may be sent to the cloud. Off by default."""
+    _check(request)
+    return {"allow": allow_cloud_fallback()}
+
+
+@ultron_router.post("/v1/ultron/cloud-fallback")
+def ultron_set_cloud_fallback(req: _CloudFallback, request: Request) -> dict[str, bool]:
+    _check(request, json_body=True)
+    path = _cloud_fallback_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"allow": req.allow}), encoding="utf-8")
+    logger.info("Cloud fallback %s", "allowed" if req.allow else "refused")
+    return {"allow": req.allow}
+
+
+@ultron_router.get("/v1/ultron/local-models")
+def ultron_local_models(request: Request) -> dict[str, Any]:
+    """What Ollama has installed, and which one answers when the cloud can't."""
+    _check(request)
+    names = _ollama_models()
+    return {
+        "models": names or [],
+        "selected": local_model(),
+        "ollama": "unreachable" if names is None else "ok",
+    }
+
+
+@ultron_router.post("/v1/ultron/local-model")
+def ultron_local_model(req: _LocalModel, request: Request) -> dict[str, Any]:
+    """Choose the offline model. Only one Ollama actually has, or it is just a typo."""
+    _check(request, json_body=True)
+    name = req.model.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Pick a model name.")
+    names = _ollama_models()
+    if names is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Ollama isn't running, so I can't check which models exist.",
+        )
+    if name not in names:
+        raise HTTPException(
+            status_code=400, detail=f"{name} isn't installed. Run: ollama pull {name}"
+        )
+    path = _local_model_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"model": name}), encoding="utf-8")
+    logger.info("Local model set to %s", name)
+    return {"model": name}
+
+
+@ultron_router.delete("/v1/ultron/local-model")
+def ultron_local_model_reset(request: Request) -> dict[str, Any]:
+    """Forget the choice, falling back to the launch default."""
+    _check(request)
+    _local_model_file().unlink(missing_ok=True)
+    return {"model": local_model()}
 
 
 @ultron_router.get("/v1/ultron/actions")
