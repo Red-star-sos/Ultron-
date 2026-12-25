@@ -38,6 +38,12 @@ and weather, news, web search and memory without the PC.
 1.0.6 adds updates from inside the app, a Settings menu with a page per topic, a
 default look of your choice, answers in the language you speak, and a quicker Pilot.
 
+**"Hey Ultron" on Android** (10 or newer). Say the name and Ultron opens and listens,
+also when the app is closed or the screen is off. Off by default: Settings →
+Voice and language → **"Hey Ultron"** downloads a 5.3 MB voice model after you agree. The
+phone recognizes the name itself, nothing is recorded or sent, and a notification shows
+while it listens.
+
 **Phone pairing on the PC** (`src/ultron/phone_link.py`). Settings → Phone →
 **Pair my phone** makes a pairing key in `~/.openjarvis/phone.key`. Requests
 from off the PC are refused on every route unless they carry it, including ones
